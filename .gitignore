@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.hypothesis/
+# large or raw artifacts live on Eagle ($SF_FAST); results are not tracked,
+# README.md reports the key replication metrics
+*.pt
+*.nsys-rep
+*.sqlite
+*.log
+core.*
+results/

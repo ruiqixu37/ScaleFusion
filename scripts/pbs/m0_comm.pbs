@@ -1,0 +1,21 @@
+#!/bin/bash
+#PBS -A lighthouse-purdue
+#PBS -q debug
+#PBS -l select=2:system=polaris
+#PBS -l place=scatter
+#PBS -l walltime=00:30:00
+#PBS -l filesystems=home:eagle
+#PBS -N sf-m0
+#PBS -j oe
+# M0: environment, A2A GB/s inside a node and across nodes, overlap smoke test,
+# and the transport choice (AWS OFI plugin vs sockets).
+ulimit -c 0
+cd /home/flamaj/ScaleFusion
+source scripts/env.sh
+nvidia-smi --query-gpu=index,name,driver_version,memory.used,memory.total --format=csv
+python -c "import torch; print('torch', torch.__version__, 'nccl', torch.cuda.nccl.version(), 'cuda', torch.version.cuda)"
+timeout 420 scripts/launch.sh 1 --net ofi -- python -m scalefusion.bench.m0_comm --tag -1node || echo "M0 1-node FAILED rc=$?"
+timeout 600 scripts/launch.sh 2 --net ofi -- python -m scalefusion.bench.m0_comm || echo "M0 2-node ofi FAILED rc=$?"
+NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET timeout 300 scripts/launch.sh 2 --net ofi -- python -m scalefusion.bench.m0_comm --sizes-mb 32 --iters 2 --tag -ncclinfo 2>&1 | grep -E "NET/|Using network|\[m0\]|NCCL INFO (Channel|comm)" | head -40
+timeout 600 scripts/launch.sh 2 --net socket -- python -m scalefusion.bench.m0_comm --sizes-mb 8,32,128 || echo "M0 2-node socket FAILED rc=$?"
+echo M0_DONE

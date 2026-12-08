@@ -1,0 +1,73 @@
+#!/bin/bash
+#PBS -A lighthouse-purdue
+#PBS -q debug
+#PBS -l select=2:system=polaris
+#PBS -l place=scatter
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:eagle
+#PBS -N sf-agent
+#PBS -j oe
+# Work-queue executor: runs task scripts dropped into $SF_FAST/jobq/inbox (name
+# order, one at a time) until the walltime margin or a STOP file. Several agents
+# (e.g. one per debug queue) may share the inbox:
+#   * a task is claimed by an atomic rename into running/;
+#   * a task whose first lines say "#SF_NODES=N" is only claimed with >= N nodes;
+#   * a task exiting 75 ("prerequisite missing") goes back to the inbox.
+# Output and exit code land in $SF_FAST/jobq/done/<task>.{out,rc}.
+ulimit -c 0
+source /home/flamaj/ScaleFusion/scripts/env.sh
+Q=$SF_FAST/jobq
+mkdir -p "$Q/inbox" "$Q/done" "$Q/running"
+WALL=${SF_WALL:-3600}
+END=$(( $(date +%s) + WALL - 150 ))
+NN=$(sort -u "$PBS_NODEFILE" | wc -l)
+ID=${PBS_JOBID%%.*}
+echo "$PBS_JOBID queue=$PBS_QUEUE nodes=$NN end=$END $(sort -u "$PBS_NODEFILE" | tr '\n' ' ')" > "$Q/ALIVE.$ID"
+echo "[agent $ID] queue=$PBS_QUEUE nodes=$NN until $(date -d @$END)"
+declare -A DEFER
+# per-GPU speed of this allocation (a step runs at its slowest GPU's pace)
+( cd "$SF_FAST/code/current" && timeout 300 scripts/launch.sh "$NN" -- python -m scalefusion.bench.gpu_probe ) \
+    > "$Q/done/gpu_probe.$ID.out" 2>&1 || true
+while [ "$(date +%s)" -lt "$END" ]; do
+  [ -f "$Q/STOP" ] && { echo "[agent $ID] STOP file"; break; }
+  [ -f "$Q/STOP.$ID" ] && { echo "[agent $ID] STOP.$ID file"; rm -f "$Q/STOP.$ID"; break; }
+  claimed=""
+  # candidates in name (priority) order; an agent with >= 4 nodes takes tasks needing >= 4 nodes first
+  for f in $(for g in "$Q"/inbox/*.sh; do [ -e "$g" ] || continue
+               n=$(head -5 "$g" 2>/dev/null | sed -n 's/^#SF_NODES=\([0-9]*\).*/\1/p' | head -1)
+               small=0; [ "$NN" -ge 4 ] && [ "${n:-1}" -lt 4 ] && small=1
+               echo "$small $(basename "$g") $g"; done | sort | awk '{print $3}'); do
+    name=$(basename "$f" .sh)
+    need=$(head -5 "$f" 2>/dev/null | sed -n 's/^#SF_NODES=\([0-9]*\).*/\1/p' | head -1)
+    [ -n "$need" ] && [ "$need" -gt "$NN" ] && continue
+    [ -n "${DEFER[$name]:-}" ] && [ "$(date +%s)" -lt "${DEFER[$name]}" ] && continue
+    if mv "$f" "$Q/running/$name.sh" 2>/dev/null; then claimed=$name; break; fi
+  done
+  if [ -z "$claimed" ]; then
+    # nothing claimable: leave after SF_IDLE_EXIT seconds instead of holding nodes until walltime
+    idle_since=${idle_since:-$(date +%s)}
+    if [ $(( $(date +%s) - idle_since )) -ge "${SF_IDLE_EXIT:-600}" ]; then echo "[agent $ID] idle, exiting"; break; fi
+    sleep 5; continue
+  fi
+  idle_since=
+  name=$claimed
+  left=$(( END - $(date +%s) ))
+  echo "[agent $ID] $(date +%T) start $name (budget ${left}s)"
+  ( cd "$SF_FAST/code/current" && SF_TASK=$name SF_AGENT=$ID SF_AGENT_NODES=$NN \
+      timeout --kill-after=20 "$left" bash "$Q/running/$name.sh" ) > "$Q/running/$name.out" 2>&1
+  rc=$?
+  if [ "$rc" = 75 ] || { [ "$rc" = 124 ] && [ "$(date +%s)" -ge $(( END - 30 )) ]; }; then
+    # 75: prerequisite missing or work left (resumable); 124 at the walltime margin: cut short
+    echo "[agent $ID] $(date +%T) defer $name (rc=$rc)"
+    mv "$Q/running/$name.out" "$Q/done/$name.deferred.out"
+    mv "$Q/running/$name.sh" "$Q/inbox/$name.sh"
+    DEFER[$name]=$(( $(date +%s) + 60 ))
+    continue
+  fi
+  echo "$rc" > "$Q/running/$name.rc"
+  echo "$ID" > "$Q/running/$name.agent"
+  for ext in sh out rc agent; do mv "$Q/running/$name.$ext" "$Q/done/$name.$ext"; done
+  echo "[agent $ID] $(date +%T) end $name rc=$rc"
+done
+rm -f "$Q/ALIVE.$ID"
+echo "[agent $ID] exit"
